@@ -23,6 +23,13 @@ export const API_ENDPOINTS = {
   // Business analytics
   BUSINESS_DASHBOARD: `${API_BASE_URL}/operations/business-dashboard`,
   PROMOTIONS: `${API_BASE_URL}/operations/send-promotions`,
+  // Tenant settings (GST, GSTIN, allowed service types)
+  TENANT_SETTINGS: `${API_BASE_URL}/operations/settings`,
+  TENANT_SETTINGS_PUBLIC: `${API_BASE_URL}/operations/settings/public`,
+  // Razorpay (each tenant uses its own Razorpay account)
+  PAYMENT_GATEWAY: `${API_BASE_URL}/payments/gateway`,
+  RAZORPAY_ORDER: `${API_BASE_URL}/payments/razorpay/order`,
+  RAZORPAY_VERIFY: `${API_BASE_URL}/payments/razorpay/verify`,
   // Add more endpoints here as needed
 };
 
@@ -644,7 +651,7 @@ export const getRestaurantData = async (domain = null, icons = {}) => {
         ...item,
         icon: (typeof item.icon === 'function' || (typeof item.icon === 'object' && item.icon && item.icon.$$typeof))
           ? item.icon
-          : defaultIcons[idx % defaultIcons.length],
+          : (typeof item.icon === 'string' && icons[item.icon]) || defaultIcons[idx % defaultIcons.length],
       }));
     }
 
@@ -1268,6 +1275,190 @@ export const tenantApi = {
   },
 };
 
+// Tenant Settings API (public.tenant_settings)
+export const SERVICE_TYPES = ['dinein', 'takeaway', 'delivery'];
+// counter = pay at the counter; online = Razorpay (only when the tenant's gateway is ready)
+export const PAYMENT_MODES = ['counter', 'online'];
+export const DEFAULT_TENANT_SETTINGS = {
+  gstPercent: 0,
+  gstin: '',
+  serviceTypes: SERVICE_TYPES,
+  // Delivery (store location + radius must be set for delivery to work)
+  storeLatitude: null,
+  storeLongitude: null,
+  deliveryRadiusKm: 0,
+  deliveryFee: 0,
+  freeDeliveryAbove: null, // null = never free
+  paymentModes: ['counter'],
+  onlinePaymentReady: false,
+};
+
+const numOrNull = (v) => (v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
+
+const normalizeTenantSettings = (data) => {
+  const types = Array.isArray(data?.serviceTypes)
+    ? SERVICE_TYPES.filter((t) => data.serviceTypes.includes(t))
+    : [];
+  const gst = Number(data?.gstPercent);
+  return {
+    gstPercent: Number.isFinite(gst) && gst >= 0 ? gst : 0,
+    gstin: typeof data?.gstin === 'string' ? data.gstin : '',
+    serviceTypes: types.length ? types : SERVICE_TYPES,
+    storeLatitude: numOrNull(data?.storeLatitude),
+    storeLongitude: numOrNull(data?.storeLongitude),
+    deliveryRadiusKm: numOrNull(data?.deliveryRadiusKm) ?? 0,
+    deliveryFee: numOrNull(data?.deliveryFee) ?? 0,
+    freeDeliveryAbove: numOrNull(data?.freeDeliveryAbove),
+    paymentModes: (() => {
+      const modes = Array.isArray(data?.paymentModes)
+        ? PAYMENT_MODES.filter((m) => data.paymentModes.includes(m))
+        : [];
+      return modes.length ? modes : ['counter'];
+    })(),
+    onlinePaymentReady: data?.onlinePaymentReady === true,
+  };
+};
+
+/** Delivery can only be offered once the restaurant set its location and radius. */
+export const isDeliveryConfigured = (s) =>
+  s?.storeLatitude != null && s?.storeLongitude != null && Number(s?.deliveryRadiusKm) > 0;
+
+export const tenantSettingsApi = {
+  // No auth: checkout shows GST and service types before the customer logs in.
+  getPublic: async (tenantId) => {
+    const response = await fetch(`${API_ENDPOINTS.TENANT_SETTINGS_PUBLIC}/${tenantId}`, {
+      headers: { Accept: 'application/json' },
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const res = await response.json();
+    if (!res?.success) throw new Error(res?.message || 'Failed to load settings');
+    return normalizeTenantSettings(res.data);
+  },
+
+  get: async () => {
+    const res = await apiCall(API_ENDPOINTS.TENANT_SETTINGS, { method: 'GET' });
+    if (!res?.success) throw new Error(res?.message || 'Failed to load settings');
+    return normalizeTenantSettings(res.data);
+  },
+
+  update: async (settings) => {
+    const res = await apiCall(API_ENDPOINTS.TENANT_SETTINGS, {
+      method: 'PUT',
+      body: JSON.stringify({
+        gstPercent: Number(settings.gstPercent),
+        gstin: (settings.gstin || '').trim().toUpperCase(),
+        serviceTypes: settings.serviceTypes,
+        storeLatitude: numOrNull(settings.storeLatitude),
+        storeLongitude: numOrNull(settings.storeLongitude),
+        deliveryRadiusKm: numOrNull(settings.deliveryRadiusKm) ?? 0,
+        deliveryFee: numOrNull(settings.deliveryFee) ?? 0,
+        freeDeliveryAbove: numOrNull(settings.freeDeliveryAbove),
+        paymentModes: settings.paymentModes,
+      }),
+    });
+    if (!res?.success) throw new Error(res?.message || 'Failed to save settings');
+    return normalizeTenantSettings(res.data);
+  },
+};
+
+/** apiCall throws "HTTP 400: {json}"; pull the server's message out of it. */
+export const apiErrorMessage = (err, fallback = 'Something went wrong') => {
+  const text = String(err?.message || '');
+  const json = text.indexOf('{');
+  if (json >= 0) {
+    try {
+      const body = JSON.parse(text.slice(json));
+      if (body?.message) return body.message;
+    } catch {
+      // not JSON
+    }
+  }
+  return text.replace(/^HTTP \d+:\s*/, '') || fallback;
+};
+
+// Razorpay payments (one Razorpay account per tenant)
+export const paymentsApi = {
+  /** Admin: { configured, enabled, keyId, hasSecret, hasWebhookSecret, mode, webhookUrl } (never secrets). */
+  getGateway: async () => {
+    const res = await apiCall(API_ENDPOINTS.PAYMENT_GATEWAY, { method: 'GET' });
+    if (!res?.success) throw new Error(res?.message || 'Failed to load payment settings');
+    return res.data;
+  },
+  /** Admin: blank keySecret/webhookSecret keep the saved ones. */
+  saveGateway: async ({ enabled, keyId, keySecret, webhookSecret, clearWebhookSecret }) => {
+    try {
+      const res = await apiCall(API_ENDPOINTS.PAYMENT_GATEWAY, {
+        method: 'PUT',
+        body: JSON.stringify({
+          enabled: !!enabled,
+          keyId: (keyId || '').trim(),
+          keySecret: (keySecret || '').trim() || null,
+          webhookSecret: (webhookSecret || '').trim() || null,
+          clearWebhookSecret: !!clearWebhookSecret,
+        }),
+      });
+      if (!res?.success) throw new Error(res?.message || 'Failed to save payment settings');
+      return res.data;
+    } catch (err) {
+      throw new Error(apiErrorMessage(err, 'Failed to save payment settings'));
+    }
+  },
+  /** Customer: starts (or resumes) the Razorpay payment for an order awaiting payment. */
+  createRazorpayOrder: async (orderId) => {
+    try {
+      const res = await apiCall(API_ENDPOINTS.RAZORPAY_ORDER, {
+        method: 'POST',
+        body: JSON.stringify({ orderId: Number(orderId) }),
+      });
+      if (!res?.success) throw new Error(res?.message || 'Could not start the payment');
+      return res.data;
+    } catch (err) {
+      throw new Error(apiErrorMessage(err, 'Could not start the payment'));
+    }
+  },
+  verifyRazorpay: async ({ razorpay_order_id, razorpay_payment_id, razorpay_signature }) => {
+    try {
+      const res = await apiCall(API_ENDPOINTS.RAZORPAY_VERIFY, {
+        method: 'POST',
+        body: JSON.stringify({
+          razorpayOrderId: razorpay_order_id,
+          razorpayPaymentId: razorpay_payment_id,
+          razorpaySignature: razorpay_signature,
+        }),
+      });
+      if (!res?.success) throw new Error(res?.message || 'Payment could not be verified');
+      return res;
+    } catch (err) {
+      throw new Error(apiErrorMessage(err, 'Payment could not be verified'));
+    }
+  },
+};
+
+// Delivery address (one per user, public.user_addresses)
+export const addressApi = {
+  /** Returns the saved address or null. */
+  get: async () => {
+    const res = await apiCall(`${API_BASE_URL}/auth/address`, { method: 'GET' });
+    return res?.data || null;
+  },
+  save: async (address) => {
+    const res = await apiCall(`${API_BASE_URL}/auth/address`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        contactName: (address.contactName || '').trim(),
+        phone: (address.phone || '').trim(),
+        addressLine1: (address.addressLine1 || '').trim(),
+        addressLine2: (address.addressLine2 || '').trim() || null,
+        pincode: (address.pincode || '').trim() || null,
+        latitude: Number(address.latitude),
+        longitude: Number(address.longitude),
+      }),
+    });
+    if (!res?.success) throw new Error(res?.message || 'Failed to save address');
+    return res.data;
+  },
+};
+
 export default {
   foodItemsApi,
   categoriesApi,
@@ -1295,4 +1486,7 @@ export default {
   promotionsApi,
   profileApi,
   tenantApi,
+  tenantSettingsApi,
+  paymentsApi,
+  addressApi,
 };

@@ -44,6 +44,11 @@ import {
   FaLinkedin,
 } from "react-icons/fa";
 
+// Icons selectable for "Why Choose Us" cards; saved in tenant details by name.
+// First six are the defaults, applied by position when an item has no valid icon.
+export const ABOUT_ICONS = { Leaf, ChefHat, Wallet, Users, Truck, Heart, Star, Award, Clock, Gift, Flame, Wine, Sparkles, UtensilsCrossed, Building2 };
+export const ABOUT_ICON_NAMES = Object.keys(ABOUT_ICONS);
+
 // --- RESTAURANT DATA (Default Fallback) ---
 export const defaultRestaurant = {
   name: "Chang Restaurant",
@@ -348,6 +353,7 @@ function useCountdown(target) {
   const [left, setLeft] = useState("");
   useEffect(() => {
     const end = new Date(target + "T23:59:59").getTime();
+    if (!target || Number.isNaN(end)) { setLeft("No expiry"); return undefined; }
     const tick = () => {
       const diff = end - Date.now();
       if (diff <= 0) { setLeft("Offer Ended"); return; }
@@ -360,6 +366,10 @@ function useCountdown(target) {
     return () => clearInterval(id);
   }, [target]);
   return left;
+}
+
+function OfferCountdown({ target }) {
+  return useCountdown(target);
 }
 
 // --- RESERVATION MODAL COMPONENT ---
@@ -524,7 +534,7 @@ export default function About() {
 
   useEffect(() => {
     let mounted = true;
-    getRestaurantData(null, { Leaf, ChefHat, Wallet, Users, Truck, Heart })
+    getRestaurantData(null, ABOUT_ICONS)
       .then((data) => {
         if (mounted && data && data.about) {
           setRestaurant(data);
@@ -771,7 +781,7 @@ color: #FFFF;
             const defaultIcons = [Leaf, ChefHat, Wallet, Users, Truck, Heart];
             const Icon = (typeof item.icon === 'function' || (typeof item.icon === 'object' && item.icon && item.icon.$$typeof))
               ? item.icon
-              : (defaultIcons[idx % defaultIcons.length] || Leaf);
+              : (ABOUT_ICONS[item.icon] || defaultIcons[idx % defaultIcons.length] || Leaf);
             return (
               <AnimatedSection key={item.text || idx} delay={idx * 50}>
                 <div className="bg-white p-5 rounded-2xl border border-[#1D2B26]/10 flex items-start gap-4 hover:border-[#E0A96D] transition-colors shadow-sm">
@@ -799,9 +809,8 @@ color: #FFFF;
 
         <div className="grid md:grid-cols-2 gap-6">
           {restaurant.specialOffers.map((offer, idx) => {
-            const timeLeft = useCountdown(offer.validTill);
             return (
-              <AnimatedSection key={offer.id} delay={idx * 100}>
+              <AnimatedSection key={offer.id || idx} delay={idx * 100}>
                 <div className="bg-white border-2 border-dashed border-[#D4A373] rounded-2xl p-6 relative overflow-hidden shadow-sm hover:shadow-md transition-shadow">
                   <div className="flex items-start justify-between mb-3">
                     <div>
@@ -815,7 +824,7 @@ color: #FFFF;
                   <p className="text-xs text-[#5B5A4E] mb-4">{offer.description}</p>
 
                   <div className="flex items-center justify-between pt-3 border-t border-[#1D2B26]/10 text-xs">
-                    <span className="text-[#5B5A4E] font-mono-code">{timeLeft}</span>
+                    <span className="text-[#5B5A4E] font-mono-code"><OfferCountdown target={offer.validTill} /></span>
                     <button
                       onClick={() => copyCoupon(offer.code)}
                       className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#0F2922] text-[#FAF6F0] font-mono-code text-xs font-semibold hover:bg-[#1A3F35] transition-colors active:scale-95"

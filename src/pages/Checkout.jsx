@@ -2,7 +2,9 @@ import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useCart } from '../context/CartContext';
 import { useOrderManagement } from '../hooks/useOrderManagement';
-import { isAuthenticated } from '../services/apiService';
+import { isAuthenticated, getCurrentUser, apiErrorMessage } from '../services/apiService';
+import { payWithRazorpay } from '../utils/razorpay';
+import DeliveryAddress from '../components/checkout/DeliveryAddress';
 
 /* ─── Inline design tokens (no external deps) ─── */
 const tokens = {
@@ -82,7 +84,7 @@ const inputBase = {
 };
 
 /* ─── Success State ─── */
-const SuccessView = ({ orderResponse, navigate }) => (
+const SuccessView = ({ orderResponse, navigate, paid = false }) => (
   <div style={{
     minHeight: '80vh',
     display: 'flex',
@@ -122,6 +124,11 @@ const SuccessView = ({ orderResponse, navigate }) => (
       <p style={{ color: tokens.textMuted, fontSize: '15px', margin: '0 0 6px' }}>
         Order <strong style={{ color: tokens.text }}>#{orderResponse.orderNumber}</strong> has been received.
       </p>
+      {paid && (
+        <p style={{ color: tokens.green, fontSize: '14px', fontWeight: 600, margin: '0 0 6px' }}>
+          ✓ Payment received
+        </p>
+      )}
       <p style={{ color: tokens.textLight, fontSize: '13px', margin: '0 0 32px' }}>
         Redirecting to your orders in a moment…
       </p>
@@ -170,6 +177,54 @@ const SuccessView = ({ orderResponse, navigate }) => (
   </div>
 );
 
+/* ─── Online payment not finished: the order is saved and waits for payment ─── */
+const PaymentPendingView = ({ pending, paying, onRetry, navigate }) => (
+  <div style={{
+    minHeight: '80vh', display: 'flex', alignItems: 'center', justifyContent: 'center',
+    padding: '24px', background: tokens.bg, fontFamily: '"DM Sans", system-ui, sans-serif',
+  }}>
+    <div style={{ maxWidth: '420px', width: '100%', textAlign: 'center' }}>
+      <div style={{
+        width: '80px', height: '80px', borderRadius: '50%', background: tokens.accentLight,
+        display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 24px', fontSize: '34px',
+      }}>💳</div>
+      <h2 style={{ fontFamily: '"Playfair Display", Georgia, serif', fontSize: '24px', fontWeight: 700, color: tokens.text, margin: '0 0 10px' }}>
+        Payment not completed
+      </h2>
+      <p style={{ color: tokens.textMuted, fontSize: '14px', margin: '0 0 6px' }}>
+        Order <strong style={{ color: tokens.text }}>#{pending.orderNumber}</strong> is saved and will be sent to the kitchen once it&apos;s paid.
+      </p>
+      {pending.message && (
+        <p style={{ color: tokens.red, fontSize: '13px', margin: '0 0 6px' }}>{pending.message}</p>
+      )}
+      <p style={{ color: tokens.textLight, fontSize: '12px', margin: '0 0 28px' }}>
+        You can also pay later from My Orders.
+      </p>
+      <button
+        onClick={onRetry}
+        disabled={paying}
+        style={{
+          width: '100%', padding: '13px', marginBottom: '10px', background: paying ? tokens.border : tokens.accent,
+          color: '#fff', border: 'none', borderRadius: tokens.radiusSm, fontSize: '14px', fontWeight: 600,
+          cursor: paying ? 'wait' : 'pointer', fontFamily: 'inherit',
+        }}
+      >
+        {paying ? 'Opening payment…' : `Pay ₹${Number(pending.finalAmount || 0).toFixed(2)} now`}
+      </button>
+      <button
+        onClick={() => navigate('/orders')}
+        style={{
+          width: '100%', padding: '13px', background: 'transparent', color: tokens.text,
+          border: `1px solid ${tokens.border}`, borderRadius: tokens.radiusSm, fontSize: '14px',
+          fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit',
+        }}
+      >
+        Go to My Orders
+      </button>
+    </div>
+  </div>
+);
+
 /* ─── Quantity Stepper ─── */
 const Stepper = ({ value, onDecrement, onIncrement }) => (
   <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -198,7 +253,9 @@ const Checkout = () => {
   const navigate = useNavigate();
   const location = useLocation();
   const {
-    cart, subtotal, tax, discount, finalAmount, itemCount,
+    cart, subtotal, tax, cgst, sgst, gstPercent, serviceTypes, discount, finalAmount, itemCount,
+    paymentModes, paymentMode, setPaymentMode,
+    deliveryFee, freeDelivery, amountForFreeDelivery, deliveryBlocked, address, inRange,
     updateQuantity, removeItem, clearCart,
     setTableId, setDeliveryMode, setNotes, getOrderData,
   } = useCart();
@@ -206,6 +263,10 @@ const Checkout = () => {
   const { placeOrder, loading, error, clearError } = useOrderManagement();
   const [orderPlaced, setOrderPlaced] = useState(false);
   const [orderResponse, setOrderResponse] = useState(null);
+  const [paidOnline, setPaidOnline] = useState(false);
+  // Online order created but not paid yet: { orderId, orderNumber, finalAmount, message }
+  const [pendingPayment, setPendingPayment] = useState(null);
+  const [paying, setPaying] = useState(false);
   const orderPlacedRef = useRef(false);
   const [focusedInput, setFocusedInput] = useState(null);
   const [availableTables, setAvailableTables] = useState([]);
@@ -277,20 +338,61 @@ const Checkout = () => {
       if (!needsTable) setTableId(0);
       const orderData = getOrderData();
       const response = await placeOrder(orderData);
-      setOrderResponse(response);
-      setOrderPlaced(true);
       orderPlacedRef.current = true;
       clearCart();
+      if (response?.status === 'awaiting_payment') {
+        // Order exists now; the kitchen gets it once Razorpay confirms the payment.
+        await startPayment(response);
+        return;
+      }
+      setOrderResponse(response);
+      setOrderPlaced(true);
       setTimeout(() => navigate('/orders'), 3000);
     } catch (err) {
       console.error('Error placing order:', err);
     }
   };
 
+  const startPayment = async (order) => {
+    setPaying(true);
+    setPendingPayment(null);
+    const user = getCurrentUser();
+    const result = await payWithRazorpay(order.orderId, {
+      name: user?.name,
+      email: user?.email,
+      color: tokens.accent,
+    });
+    setPaying(false);
+    if (result.status === 'paid') {
+      setPaidOnline(true);
+      setOrderResponse(order);
+      setOrderPlaced(true);
+      setTimeout(() => navigate('/orders'), 3000);
+    } else {
+      setPendingPayment({
+        orderId: order.orderId,
+        orderNumber: order.orderNumber,
+        finalAmount: order.finalAmount,
+        message: result.status === 'failed' ? result.message : '',
+      });
+    }
+  };
+
   const formatPrice = (price) => `₹${price.toFixed(2)}`;
 
   if (orderPlaced && orderResponse) {
-    return <SuccessView orderResponse={orderResponse} navigate={navigate} />;
+    return <SuccessView orderResponse={orderResponse} navigate={navigate} paid={paidOnline} />;
+  }
+
+  if (pendingPayment) {
+    return (
+      <PaymentPendingView
+        pending={pendingPayment}
+        paying={paying}
+        onRetry={() => startPayment(pendingPayment)}
+        navigate={navigate}
+      />
+    );
   }
 
   const inputStyle = (name) => ({
@@ -299,7 +401,10 @@ const Checkout = () => {
     boxShadow: focusedInput === name ? `0 0 0 3px ${tokens.accentLight}` : 'none',
   });
 
-  const canPlace = !loading && itemCount > 0 && (needsTable ? !!cart.tableId : true);
+  const busy = loading || paying;
+  const payOnline = paymentMode === 'online';
+  const canPlace = !busy && itemCount > 0 && (needsTable ? !!cart.tableId : true) && !deliveryBlocked;
+  const deliveryHint = !deliveryBlocked ? '' : !address ? 'Add your delivery address to continue.' : !inRange ? 'Your address is not under our delivery range.' : '';
 
   return (
     <div
@@ -459,7 +564,7 @@ const Checkout = () => {
                       { value: 'dinein', label: '🪑 Dine In' },
                       { value: 'takeaway', label: '📦 Takeaway' },
                       { value: 'delivery', label: '🛵 Delivery' },
-                    ].map(({ value, label }) => (
+                    ].filter(({ value }) => serviceTypes.includes(value)).map(({ value, label }) => (
                       <button
                         key={value}
                         className={`delivery-chip${cart.deliveryMode === value ? ' active' : ''}`}
@@ -470,6 +575,30 @@ const Checkout = () => {
                     ))}
                   </div>
                 </div>
+
+                {/* Payment option — only when the restaurant offers more than one */}
+                {paymentModes.length > 1 && (
+                  <div>
+                    <Label>Payment</Label>
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                      {[
+                        { value: 'online', label: '💳 Pay online (UPI / Card)' },
+                        { value: 'counter', label: cart.deliveryMode === 'delivery' ? '💵 Pay on delivery' : '💵 Pay at counter' },
+                      ].filter(({ value }) => paymentModes.includes(value)).map(({ value, label }) => (
+                        <button
+                          key={value}
+                          className={`delivery-chip${paymentMode === value ? ' active' : ''}`}
+                          onClick={() => setPaymentMode(value)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Delivery address + range check — only for delivery */}
+                {cart.deliveryMode === 'delivery' && <DeliveryAddress />}
 
                 {/* Table number — only shown for dine-in */}
                 {needsTable && (
@@ -550,10 +679,33 @@ const Checkout = () => {
                   <span>Subtotal ({itemCount} {itemCount === 1 ? 'item' : 'items'})</span>
                   <span style={{ color: tokens.text, fontWeight: 500 }}>{formatPrice(subtotal)}</span>
                 </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', color: tokens.textMuted }}>
-                  <span>Tax (0%)</span>
-                  <span style={{ color: tokens.text, fontWeight: 500 }}>{formatPrice(tax)}</span>
-                </div>
+                {gstPercent > 0 && (
+                  <>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', color: tokens.textMuted }}>
+                      <span>CGST ({gstPercent / 2}%)</span>
+                      <span style={{ color: tokens.text, fontWeight: 500 }}>{formatPrice(cgst)}</span>
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', color: tokens.textMuted }}>
+                      <span>SGST ({gstPercent / 2}%)</span>
+                      <span style={{ color: tokens.text, fontWeight: 500 }}>{formatPrice(sgst)}</span>
+                    </div>
+                  </>
+                )}
+                {cart.deliveryMode === 'delivery' && inRange && (
+                  <>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', color: tokens.textMuted }}>
+                      <span>Delivery fee</span>
+                      <span style={{ color: freeDelivery || deliveryFee === 0 ? tokens.green : tokens.text, fontWeight: 600 }}>
+                        {freeDelivery || deliveryFee === 0 ? 'FREE' : formatPrice(deliveryFee)}
+                      </span>
+                    </div>
+                    {amountForFreeDelivery > 0 && deliveryFee > 0 && (
+                      <div style={{ fontSize: '12px', color: tokens.green, background: tokens.greenBg, padding: '6px 10px', borderRadius: tokens.radiusSm }}>
+                        Add {formatPrice(amountForFreeDelivery)} more for free delivery
+                      </div>
+                    )}
+                  </>
+                )}
                 {discount > 0 && (
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', color: tokens.green }}>
                     <span>Discount applied</span>
@@ -597,7 +749,7 @@ const Checkout = () => {
                   alignItems: 'flex-start',
                 }}>
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ flexShrink: 0, marginTop: '1px' }}><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-                  {error}
+                  {apiErrorMessage({ message: error }, 'Could not place the order')}
                 </div>
               )}
 
@@ -613,6 +765,20 @@ const Checkout = () => {
                   fontWeight: 500,
                 }}>
                   ⚠️ Please enter a table number to continue.
+                </div>
+              )}
+
+              {deliveryHint && (
+                <div style={{
+                  background: tokens.redBg,
+                  borderRadius: tokens.radiusSm,
+                  padding: '10px 14px',
+                  color: tokens.red,
+                  fontSize: '12px',
+                  marginBottom: '16px',
+                  fontWeight: 500,
+                }}>
+                  ⚠️ {deliveryHint}
                 </div>
               )}
 
@@ -639,17 +805,17 @@ const Checkout = () => {
                   gap: '8px',
                 }}
               >
-                {loading ? (
+                {busy ? (
                   <>
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" style={{ animation: 'spin 0.8s linear infinite' }}>
                       <path d="M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z" opacity=".25"/>
                       <path d="M21 12a9 9 0 0 0-9-9"/>
                     </svg>
-                    Placing Order…
+                    {paying ? 'Opening payment…' : 'Placing Order…'}
                   </>
                 ) : (
                   <>
-                    Place Order
+                    {payOnline ? 'Pay & Place Order' : 'Place Order'}
                     <span style={{ opacity: 0.85, fontWeight: 400, fontSize: '13px' }}>· {formatPrice(finalAmount)}</span>
                   </>
                 )}
@@ -684,7 +850,7 @@ const Checkout = () => {
         {/* Mini summary */}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '2px' }}>
           <span style={{ fontSize: '12px', color: tokens.textMuted }}>
-            {itemCount} {itemCount === 1 ? 'item' : 'items'} · Tax {formatPrice(tax)}
+            {itemCount} {itemCount === 1 ? 'item' : 'items'}{gstPercent > 0 ? ` · GST ${formatPrice(tax)}` : ''}{deliveryFee > 0 ? ` · Delivery ${formatPrice(deliveryFee)}` : ''}
           </span>
           <span style={{
             fontFamily: '"Playfair Display", Georgia, serif',
@@ -711,11 +877,16 @@ const Checkout = () => {
             gap: '8px',
           }}
         >
-          {loading ? 'Placing Order…' : 'Place Order'}
+          {paying ? 'Opening payment…' : loading ? 'Placing Order…' : payOnline ? `Pay ${formatPrice(finalAmount)}` : 'Place Order'}
         </button>
         {needsTable && !cart.tableId && (
           <p style={{ fontSize: '11px', color: tokens.accentDark, textAlign: 'center', margin: 0 }}>
             ⚠️ Enter a table number above to continue
+          </p>
+        )}
+        {deliveryHint && (
+          <p style={{ fontSize: '11px', color: tokens.red, textAlign: 'center', margin: 0 }}>
+            ⚠️ {deliveryHint}
           </p>
         )}
       </div>

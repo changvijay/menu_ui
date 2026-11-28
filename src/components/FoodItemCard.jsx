@@ -1,15 +1,16 @@
-import { useState, useEffect } from "react";
-import { useCart } from '../context/CartContext';
+import { useState, useEffect, memo } from "react";
 import { useNavigate } from 'react-router-dom';
 import { isAuthenticated, ratingsApi } from '../services/apiService';
+import { cldImage, cldSrcSet } from '../utils/image';
 
 /* ─────────────────────────────────────────────
    FoodItemCard — Mobile-first, fully interactive with cart integration
-   Props: item (object)
+   Props: item, cartQuantity, onAdd(item, qty), onSetQuantity(item, qty), eagerImage
+   Memoized: the cart is passed in (not read from context) so a cart change only
+   re-renders the card whose quantity changed. Callbacks must be stable (CartContext).
 ─────────────────────────────────────────── */
-const FoodItemCard = ({ item = {} }) => {
+const FoodItemCard = ({ item = {}, cartQuantity = 0, onAdd, onSetQuantity, eagerImage = false }) => {
   const navigate = useNavigate();
-  const { addItem, updateQuantity: updateCartQuantity, removeItem, cart } = useCart();
 
   const {
     id,
@@ -31,10 +32,6 @@ const FoodItemCard = ({ item = {} }) => {
     isNew = false,
     isHot = false,
   } = item;
-
-  // Get current quantity from cart
-  const currentCartItem = cart.items.find(cartItem => cartItem.foodItemId === id);
-  const cartQuantity = currentCartItem ? currentCartItem.quantity : 0;
 
   const [qty, setQty] = useState(cartQuantity);
   const [wishlisted, setWish] = useState(false);
@@ -193,23 +190,8 @@ const FoodItemCard = ({ item = {} }) => {
       return;
     }
 
-    const cartIndex = cart.items.findIndex(
-      cartItem => cartItem.foodItemId === id
-    );
-
-    if (newQty <= 0) {
-      // Remove from cart
-      if (cartIndex > -1) {
-        removeItem(cartIndex);
-      }
-    } else if (newQty > qty) {
-      // Adding items to cart
-      const quantityToAdd = newQty - qty;
-      addItem(item, quantityToAdd);
-    } else if (newQty < qty && cartIndex > -1) {
-      // Decreasing quantity
-      updateCartQuantity(cartIndex, newQty);
-    }
+    // 0 removes it; otherwise sets the exact quantity (adds the item if it's new)
+    onSetQuantity?.(item, Math.max(0, newQty));
   };
 
   const handleAddToCart = () => {
@@ -218,7 +200,7 @@ const FoodItemCard = ({ item = {} }) => {
       return;
     }
 
-    addItem(item, 1);
+    onAdd?.(item, 1);
   };
 
   return (
@@ -253,8 +235,9 @@ const FoodItemCard = ({ item = {} }) => {
             aria-label="Close image"
           >✕</button>
           <img
-            src={image}
+            src={cldImage(image, { w: 1200, h: 1200, fit: 'limit' })}
             alt={name}
+            decoding="async"
             onClick={e => e.stopPropagation()}
             style={{
               maxWidth: '100%', maxHeight: '90vh',
@@ -719,7 +702,15 @@ const FoodItemCard = ({ item = {} }) => {
       {/* ── Image ── */}
       <div style={{ position: "relative", height: 200, background: "#f0eeea", overflow: "hidden" }}>
         {image && !imgErr ? (
-          <img src={image} alt={name} onError={() => setImgErr(true)}
+          <img
+            src={cldImage(image, { w: 480, h: 400 })}
+            srcSet={cldSrcSet(image, { w: 480, h: 400 })}
+            alt={name}
+            width={480}
+            height={400}
+            loading={eagerImage ? 'eager' : 'lazy'}
+            decoding="async"
+            onError={() => setImgErr(true)}
             onClick={() => setImgModal(true)}
             style={{ width: "100%", height: "100%", objectFit: "cover", cursor: 'zoom-in' }} />
         ) : (
@@ -1030,4 +1021,4 @@ const tagStyle = (bg, color) => ({
   textTransform: "uppercase", background: bg, color,
 });
 
-export default FoodItemCard;
+export default memo(FoodItemCard);

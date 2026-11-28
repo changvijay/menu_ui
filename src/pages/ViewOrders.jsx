@@ -1,8 +1,11 @@
 import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useOrderManagement } from '../hooks/useOrderManagement';
-import { isAuthenticated, cafeTablesApi } from '../services/apiService';
+import { isAuthenticated, cafeTablesApi, getCurrentUser } from '../services/apiService';
+import { payWithRazorpay } from '../utils/razorpay';
 import { printReceipt } from '../utils/printReceipt';
+import { useCart } from '../context/CartContext';
+import { googleMapsLink } from '../utils/geo';
 
 /* ─── Design Tokens ─── */
 const t = {
@@ -29,6 +32,7 @@ const t = {
 
 /* ─── Status config ─── */
 const STATUS = {
+  awaiting_payment: { dot: '#DC2626', bg: '#FEF2F2', text: '#991B1B', label: 'Awaiting Payment', strip: '#F87171' },
   pending:          { dot: '#F59E0B', bg: '#FFFBEB', text: '#92400E', label: 'Pending',          strip: '#F59E0B' },
   confirmed:        { dot: '#3B82F6', bg: '#EFF6FF', text: '#1E40AF', label: 'Confirmed',        strip: '#3B82F6' },
   preparing:        { dot: '#F97316', bg: '#FFF7ED', text: '#9A3412', label: 'Preparing',        strip: '#F97316' },
@@ -149,9 +153,52 @@ const STATUS_STEPS = [
   { key: 'completed',        label: 'Complete',         icon: '✓' },
 ];
 
+/* ─── Pay now: online order not paid yet (sent to the kitchen once paid) ─── */
+const PayNowBar = ({ order, onPaid }) => {
+  const [paying, setPaying] = useState(false);
+  const [message, setMessage] = useState('');
+
+  const pay = async (e) => {
+    e.stopPropagation();
+    setPaying(true);
+    setMessage('');
+    const user = getCurrentUser();
+    const result = await payWithRazorpay(order.id, { name: user?.name, email: user?.email, color: t.accent });
+    setPaying(false);
+    if (result.status === 'paid') onPaid?.();
+    else if (result.status === 'failed') setMessage(result.message);
+  };
+
+  return (
+    <div
+      onClick={(e) => e.stopPropagation()}
+      style={{
+        padding: '12px 20px', borderTop: `1px solid ${t.borderLight}`, background: '#FEF2F2',
+        display: 'flex', flexWrap: 'wrap', gap: '10px', alignItems: 'center', justifyContent: 'space-between',
+      }}
+    >
+      <span style={{ fontSize: '12px', color: '#991B1B', lineHeight: 1.5 }}>
+        💳 Not paid yet. The kitchen gets this order once it&apos;s paid.
+        {message && <><br /><strong>{message}</strong></>}
+      </span>
+      <button
+        onClick={pay}
+        disabled={paying}
+        style={{
+          padding: '8px 18px', borderRadius: '20px', border: 'none',
+          background: paying ? '#FCA5A5' : '#DC2626', color: '#fff',
+          fontSize: '13px', fontWeight: 700, cursor: paying ? 'wait' : 'pointer', fontFamily: 'inherit',
+        }}
+      >
+        {paying ? 'Opening…' : `Pay ${formatPrice(order.finalAmount)} now`}
+      </button>
+    </div>
+  );
+};
+
 /* ─── StatusStepper ─── */
 const StatusStepper = ({ status }) => {
-  if (status === 'cancelled') return null;
+  if (status === 'cancelled' || status === 'awaiting_payment') return null;
   const currentIdx = STATUS_STEPS.findIndex(s => s.key === status);
   return (
     <div style={{
@@ -215,6 +262,7 @@ const StatusStepper = ({ status }) => {
 
 /* ─── OrderItemsModal ─── */
 const OrderItemsModal = ({ order, onClose, tablesMap, userRole }) => {
+  const { gstin } = useCart();
   useEffect(() => {
     const onKey = (e) => { if (e.key === 'Escape') onClose(); };
     document.addEventListener('keydown', onKey);
@@ -295,7 +343,7 @@ const OrderItemsModal = ({ order, onClose, tablesMap, userRole }) => {
           <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
             {['admin', 'cashier'].includes((userRole || '').toLowerCase()) && (
               <button
-                onClick={() => printReceipt(order, tablesMap)}
+                onClick={() => printReceipt(order, tablesMap, { gstin })}
                 title="Print Bill"
                 style={{
                   background: t.surfaceAlt,
@@ -343,6 +391,39 @@ const OrderItemsModal = ({ order, onClose, tablesMap, userRole }) => {
         </div>
 
         <StatusStepper status={order.status} />
+
+        {/* Delivery address */}
+        {order.deliveryMode === 'delivery' && order.deliveryAddress && (
+          <div style={{ padding: '12px 24px 0', flexShrink: 0 }}>
+            <div style={{
+              padding: '9px 12px', background: t.surfaceAlt || '#F5F3EE', borderRadius: t.radiusXs,
+              fontSize: '12px', color: t.text, display: 'flex', gap: '6px', alignItems: 'flex-start',
+            }}>
+              <span style={{ flexShrink: 0 }}>🛵</span>
+              <span style={{ lineHeight: 1.5 }}>
+                <strong>{order.deliveryAddress.contactName}</strong> ·{' '}
+                <a href={`tel:${order.deliveryAddress.phone}`} style={{ color: t.accentDark }}>{order.deliveryAddress.phone}</a>
+                <br />
+                {[order.deliveryAddress.addressLine2, order.deliveryAddress.addressLine1].filter(Boolean).join(', ')}
+                {order.deliveryAddress.pincode ? ` - ${order.deliveryAddress.pincode}` : ''}
+                {order.deliveryDistanceKm != null ? ` · ${order.deliveryDistanceKm} km` : ''}
+                {order.deliveryAddress.latitude != null && (
+                  <>
+                    <br />
+                    <a
+                      href={googleMapsLink(order.deliveryAddress.latitude, order.deliveryAddress.longitude)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      style={{ color: t.accentDark, fontWeight: 600 }}
+                    >
+                      Open in Google Maps ↗
+                    </a>
+                  </>
+                )}
+              </span>
+            </div>
+          </div>
+        )}
 
         {/* Notes */}
         {order.notes && (
@@ -442,6 +523,11 @@ const OrderItemsModal = ({ order, onClose, tablesMap, userRole }) => {
               <span>Tax</span><span>{formatPrice(order.tax)}</span>
             </div>
           )}
+          {order.deliveryMode === 'delivery' && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', color: t.textMuted, marginBottom: '6px' }}>
+              <span>Delivery fee</span><span>{Number(order.deliveryFee) > 0 ? formatPrice(order.deliveryFee) : 'FREE'}</span>
+            </div>
+          )}
           <div style={{
             display: 'flex', justifyContent: 'space-between', alignItems: 'center',
             paddingTop: '8px', borderTop: `1px solid ${t.border}`, marginTop: '4px',
@@ -459,7 +545,7 @@ const OrderItemsModal = ({ order, onClose, tablesMap, userRole }) => {
 };
 
 /* ─── OrderCard ─── */
-const OrderCard = ({ order, showActions, userRole, onStatusUpdate, onCardClick, loading, wsConnected, manualReconnect, animDelay = 0, tablesMap }) => {
+const OrderCard = ({ order, showActions, userRole, onStatusUpdate, onCardClick, loading, wsConnected, manualReconnect, animDelay = 0, tablesMap, onPaid }) => {
   const [showWaitInput, setShowWaitInput] = useState(false);
   const [waitVal, setWaitVal] = useState(order.avgWaitTime || '');
   const cfg = STATUS[order.status] || STATUS.pending;
@@ -470,9 +556,10 @@ const OrderCard = ({ order, showActions, userRole, onStatusUpdate, onCardClick, 
     onStatusUpdate(order.id, `payment:${v}`);
   };
 
-  const statusButtons = showActions ? getStatusButtons(order, userRole) : [];
-  const showPayment   = showActions && canUpdatePayment(userRole);
-  const showWaitTime  = showActions && canUpdateWaitTime(userRole);
+  const awaitingPayment = order.status === 'awaiting_payment';
+  const statusButtons = showActions && !awaitingPayment ? getStatusButtons(order, userRole) : [];
+  const showPayment   = showActions && !awaitingPayment && canUpdatePayment(userRole);
+  const showWaitTime  = showActions && !awaitingPayment && canUpdateWaitTime(userRole);
   const hasAnyAction  = statusButtons.length > 0 || showPayment || showWaitTime;
 
   return (
@@ -598,6 +685,8 @@ const OrderCard = ({ order, showActions, userRole, onStatusUpdate, onCardClick, 
         </div>
 
         <StatusStepper status={order.status} />
+
+        {awaitingPayment && <PayNowBar order={order} onPaid={onPaid} />}
 
         {/* ── Actions ── */}
         {hasAnyAction && (
@@ -849,7 +938,7 @@ const ViewOrders = () => {
   const {
     orders, pendingOrders, userOrders, loading, error,
     isUserAdmin, userRole, wsConnected, manualReconnect,
-    updateOrderStatus, fetchAllOrders, fetchPendingOrders, clearError,
+    updateOrderStatus, fetchAllOrders, fetchPendingOrders, clearError, refreshData,
   } = useOrderManagement();
 
   const [activeTab, setActiveTab] = useState('pending');
@@ -1123,6 +1212,7 @@ const ViewOrders = () => {
                 manualReconnect={manualReconnect}
                 animDelay={i * 35}
                 tablesMap={tablesMap}
+                onPaid={refreshData}
               />
             ))
           )}

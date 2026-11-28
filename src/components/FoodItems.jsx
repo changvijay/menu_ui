@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useMemo, useDeferredValue, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useCart } from '../context/CartContext';
@@ -478,6 +478,49 @@ const SORT_OPTIONS = [
   { value: 'rating', label: 'Rating', desc: 'Highest rated first', icon: '⭐' },
 ];
 
+/* ── Menu cache: render instantly on repeat visits, refresh in the background ── */
+const MENU_CACHE_PREFIX = 'menu_cache_v1:';
+// The API serves the tenant in the JWT, so the cache is keyed by that (available without a network call).
+const tokenTenantId = (token) => {
+  try {
+    const payload = JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+    return payload?.tenant_id ? String(payload.tenant_id) : null;
+  } catch {
+    return null;
+  }
+};
+const readMenuCache = (tenantId) => {
+  if (!tenantId) return null;
+  try {
+    const raw = localStorage.getItem(MENU_CACHE_PREFIX + tenantId);
+    const data = raw ? JSON.parse(raw) : null;
+    return Array.isArray(data?.items) && Array.isArray(data?.categories) ? data : null;
+  } catch {
+    return null;
+  }
+};
+const writeMenuCache = (tenantId, items, categories) => {
+  if (!tenantId) return;
+  try {
+    localStorage.setItem(MENU_CACHE_PREFIX + tenantId, JSON.stringify({ items, categories, savedAt: Date.now() }));
+  } catch {
+    // storage full or blocked: the menu still works, just without the cache
+  }
+};
+const clearMenuCache = () => {
+  try {
+    Object.keys(localStorage)
+      .filter((k) => k.startsWith(MENU_CACHE_PREFIX))
+      .forEach((k) => localStorage.removeItem(k));
+  } catch {
+    // ignore
+  }
+};
+
+/* ── Infinite scroll ── */
+const PAGE_SIZE = 12;
+const EAGER_IMAGES = 4; // first row loads immediately, the rest lazily
+
 /* ── Filter config ── */
 const FILTER_CHIPS = [
   { key: 'vegan', label: '🌱 Vegan' },
@@ -487,14 +530,17 @@ const FILTER_CHIPS = [
 
 const FoodItems = () => {
   const { token, login, tenantId } = useAuth();
-  const { itemCount, finalAmount } = useCart();
+  const { itemCount, finalAmount, cart, addItem, setFoodQuantity } = useCart();
   const navigate = useNavigate();
+  const cacheKey = token ? tokenTenantId(token) : null;
 
-  const [foodItems, setFoodItems] = useState([]);
-  const [categories, setCategories] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const [cached] = useState(() => readMenuCache(cacheKey));
+  const [foodItems, setFoodItems] = useState(() => cached?.items || []);
+  const [categories, setCategories] = useState(() => cached?.categories || []);
+  const [loading, setLoading] = useState(() => !cached);
   const [error, setError] = useState(null);
   const [query, setQuery] = useState('');
+  const deferredQuery = useDeferredValue(query);
   const [filters, setFilters] = useState({
     vegan: false,
     glutenFree: false,
@@ -504,59 +550,112 @@ const FoodItems = () => {
   const [sortBy, setSortBy] = useState('name');
   const [showSort, setShowSort] = useState(false);
 
-  // Pagination State
-  const [currentPage, setCurrentPage] = useState(1);
-  const itemsPerPage = 8;
+  // Infinite scroll: how many of the filtered items are rendered
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const searchRef = useRef(null);
+  const sentinelRef = useRef(null);
 
   useEffect(() => {
     fetchData();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
 
-  // Reset page when filters, query, or sorting changes
+  // Back to the top of the list when filters, query, or sorting change
   useEffect(() => {
-    setCurrentPage(1);
-  }, [query, filters, sortBy]);
+    setVisibleCount(PAGE_SIZE);
+  }, [deferredQuery, filters, sortBy]);
 
   const fetchData = async () => {
+    // With a cached menu the page is already showing; refresh quietly.
+    const cachedNow = readMenuCache(cacheKey);
+    const hasCache = !!cachedNow;
+    if (cachedNow) {
+      setFoodItems(cachedNow.items);
+      setCategories(cachedNow.categories);
+      setLoading(false);
+    }
     try {
-      setLoading(true); setError(null);
+      if (!hasCache) setLoading(true);
+      setError(null);
 
       const [apiData, categoriesData] = await Promise.all([
         foodItemsApi.getAll(),
         categoriesApi.getAll()
       ]);
 
-      setFoodItems(apiData.map(transformFoodItem));
-      setCategories(categoriesData.map(transformCategory).filter(cat => cat.isActive));
+      const items = apiData.map(transformFoodItem);
+      const cats = categoriesData.map(transformCategory).filter(cat => cat.isActive);
+      setFoodItems(items);
+      setCategories(cats);
+      writeMenuCache(cacheKey, items, cats);
     } catch (err) {
-      setError(err.message || 'Failed to fetch menu data');
+      const message = err.message || 'Failed to fetch menu data';
+      // Logged out / token expired: never keep showing a cached menu.
+      if (message.startsWith('No authentication token') || message.startsWith('Authentication failed')) {
+        clearMenuCache();
+        setFoodItems([]);
+        setCategories([]);
+        setError(message.startsWith('No authentication token') ? message : 'No authentication token found. Please log in.');
+      } else if (!hasCache) {
+        setError(message);
+      } // else: keep the cached menu on a network error
     } finally {
       setLoading(false);
     }
   };
 
-  const filteredAndSortedItems = foodItems
-    .filter(item => {
-      if (query && !item.name?.toLowerCase().includes(query.toLowerCase())) return false;
-      if (filters.vegan && !item.isVegan) return false;
-      if (filters.glutenFree && !item.isGlutenFree) return false;
-      if (filters.availableOnly && !item.isAvailable) return false;
-      if (filters.category && !item.categories.includes(filters.category)) return false;
-      return true;
-    })
-    .sort((a, b) => {
-      if (sortBy === 'price') return (a.price || 0) - (b.price || 0);
-      if (sortBy === 'rating') return (b.averageRating || 0) - (a.averageRating || 0);
-      return (a.name || '').localeCompare(b.name || '');
-    });
-
-  // Pagination calculations
-  const totalPages = Math.ceil(filteredAndSortedItems.length / itemsPerPage);
-  const paginatedItems = filteredAndSortedItems.slice(
-    (currentPage - 1) * itemsPerPage,
-    currentPage * itemsPerPage
+  // Lower-cased names once per menu load, not on every keystroke
+  const searchIndex = useMemo(
+    () => foodItems.map((item) => ({ item, name: (item.name || '').toLowerCase() })),
+    [foodItems]
   );
+
+  const filteredAndSortedItems = useMemo(() => {
+    const q = deferredQuery.trim().toLowerCase();
+    return searchIndex
+      .filter(({ item, name }) => {
+        if (q && !name.includes(q)) return false;
+        if (filters.vegan && !item.isVegan) return false;
+        if (filters.glutenFree && !item.isGlutenFree) return false;
+        if (filters.availableOnly && !item.isAvailable) return false;
+        if (filters.category && !item.categories.includes(filters.category)) return false;
+        return true;
+      })
+      .map(({ item }) => item)
+      .sort((a, b) => {
+        if (sortBy === 'price') return (a.price || 0) - (b.price || 0);
+        if (sortBy === 'rating') return (b.averageRating || 0) - (a.averageRating || 0);
+        return (a.name || '').localeCompare(b.name || '');
+      });
+  }, [searchIndex, deferredQuery, filters, sortBy]);
+
+  const visibleItems = useMemo(
+    () => filteredAndSortedItems.slice(0, visibleCount),
+    [filteredAndSortedItems, visibleCount]
+  );
+  const hasMore = visibleCount < filteredAndSortedItems.length;
+  const loadMore = useCallback(() => setVisibleCount((c) => c + PAGE_SIZE), []);
+
+  // Load the next batch shortly before the user reaches the end of the list
+  useEffect(() => {
+    const el = sentinelRef.current;
+    if (!el || !hasMore || typeof IntersectionObserver === 'undefined') return undefined;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) loadMore();
+      },
+      { rootMargin: '600px 0px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [hasMore, loadMore, visibleItems.length]);
+
+  // Quantity per dish, so each memoized card only re-renders when its own quantity changes
+  const qtyById = useMemo(() => {
+    const map = {};
+    cart.items.forEach((ci) => { map[ci.foodItemId] = ci.quantity; });
+    return map;
+  }, [cart.items]);
 
   const toggleFilter = key => setFilters(prev => ({ ...prev, [key]: !prev[key] }));
   const toggleCategory = categoryName => {
@@ -702,7 +801,7 @@ const FoodItems = () => {
           {/* Footer meta */}
           <div className="fi-bar-foot">
             <span className="fi-count">
-              Showing <b>{paginatedItems.length > 0 ? (currentPage - 1) * itemsPerPage + 1 : 0}</b>–<b>{Math.min(currentPage * itemsPerPage, filteredAndSortedItems.length)}</b> of <b>{filteredAndSortedItems.length}</b> items
+              Showing <b>{visibleItems.length}</b> of <b>{filteredAndSortedItems.length}</b> items
             </span>
             {(activeFilterCount > 0 || query || sortBy !== 'name') && (
               <button className="fi-clear" onClick={clearAll}>Reset all</button>
@@ -712,7 +811,7 @@ const FoodItems = () => {
 
         {/* ── Food Grid ── */}
         <div className="fi-grid">
-          {paginatedItems.length === 0 ? (
+          {visibleItems.length === 0 ? (
             <div className="fi-empty">
               <div className="fi-empty-icon">🍽️</div>
               <div className="fi-empty-title">
@@ -728,34 +827,24 @@ const FoodItems = () => {
               )}
             </div>
           ) : (
-            paginatedItems.map((item, index) => (
+            visibleItems.map((item, index) => (
               <FoodItemCard
                 key={item.id || index}
                 item={item}
+                cartQuantity={qtyById[item.id] || 0}
+                onAdd={addItem}
+                onSetQuantity={setFoodQuantity}
+                eagerImage={index < EAGER_IMAGES}
               />
             ))
           )}
         </div>
 
-        {/* ── Pagination Controls ── */}
-        {totalPages > 1 && (
-          <div className="fi-pagination">
-            <button
-              className="fi-page-btn"
-              disabled={currentPage === 1}
-              onClick={() => setCurrentPage(prev => Math.max(prev - 1, 1))}
-            >
-              ← Prev
-            </button>
-            <span className="fi-page-info">
-              Page <b>{currentPage}</b> of <b>{totalPages}</b>
-            </span>
-            <button
-              className="fi-page-btn"
-              disabled={currentPage === totalPages}
-              onClick={() => setCurrentPage(prev => Math.min(prev + 1, totalPages))}
-            >
-              Next →
+        {/* ── Infinite scroll: sentinel + fallback button ── */}
+        {hasMore && (
+          <div ref={sentinelRef} className="fi-pagination">
+            <button className="fi-page-btn" onClick={loadMore}>
+              Show more dishes ({filteredAndSortedItems.length - visibleItems.length} left)
             </button>
           </div>
         )}

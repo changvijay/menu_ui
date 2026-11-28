@@ -1,30 +1,40 @@
+import { lazy, Suspense } from 'react'
 import { BrowserRouter as Router, Routes, Route } from 'react-router-dom'
 import { AuthProvider } from './context/AuthContext'
 import { AdminProvider } from './context/AdminContext'
 import { CartProvider } from './context/CartContext'
 import { OrderNotificationProvider } from './context/OrderNotificationContext'
 import { AdminGuard } from './components/admin/AdminGuard'
-import AdminLayout from './components/admin/AdminLayout'
 import Navbar from './components/Navbar'
 import Home from './pages/Home'
-import About from './pages/About'
-import Contact from './pages/Contact'
 import AuthCallback from './pages/AuthCallback'
-import Checkout from './pages/Checkout'
-import ViewOrders from './pages/ViewOrders'
-import Profile from './pages/Profile'
-import IngredientsPage from './pages/admin/IngredientsPage'
-import AllergensPage from './pages/admin/AllergensPage'
-import CategoriesPage from './pages/admin/CategoriesPage'
-import FoodItemsPage from './pages/admin/FoodItemsPage'
-// Operations pages
-import CashFlowPage from './pages/admin/CashFlowPage'
-import CafeTablesPage from './pages/admin/CafeTablesPage'
-import InventoryPage from './pages/admin/InventoryPage'
-import UsersPage from './pages/admin/UsersPage'
-import BusinessDashboardPage from './pages/admin/BusinessDashboardPage'
-import PromotionsPage from './pages/admin/PromotionsPage'
-import UpdateAboutPage from './pages/admin/UpdateAboutPage'
+
+// Everything except the menu (Home) and the login callback is split into its own chunk,
+// so the first visit only downloads what the menu needs (leaflet/recharts/admin load on demand).
+const About = lazy(() => import('./pages/About'))
+const Contact = lazy(() => import('./pages/Contact'))
+const Checkout = lazy(() => import('./pages/Checkout'))
+const ViewOrders = lazy(() => import('./pages/ViewOrders'))
+const Profile = lazy(() => import('./pages/Profile'))
+const AdminLayout = lazy(() => import('./components/admin/AdminLayout'))
+const IngredientsPage = lazy(() => import('./pages/admin/IngredientsPage'))
+const AllergensPage = lazy(() => import('./pages/admin/AllergensPage'))
+const CategoriesPage = lazy(() => import('./pages/admin/CategoriesPage'))
+const FoodItemsPage = lazy(() => import('./pages/admin/FoodItemsPage'))
+const CashFlowPage = lazy(() => import('./pages/admin/CashFlowPage'))
+const CafeTablesPage = lazy(() => import('./pages/admin/CafeTablesPage'))
+const InventoryPage = lazy(() => import('./pages/admin/InventoryPage'))
+const UsersPage = lazy(() => import('./pages/admin/UsersPage'))
+const BusinessDashboardPage = lazy(() => import('./pages/admin/BusinessDashboardPage'))
+const PromotionsPage = lazy(() => import('./pages/admin/PromotionsPage'))
+const UpdateAboutPage = lazy(() => import('./pages/admin/UpdateAboutPage'))
+
+const PageFallback = () => (
+  <div style={{ minHeight: '50vh', display: 'flex', alignItems: 'center', justifyContent: 'center' }} aria-busy="true">
+    <div className="animate-spin" style={{ width: 36, height: 36, borderRadius: '50%', border: '3px solid #E4DDD2', borderTopColor: '#C97B2B' }} />
+  </div>
+)
+import Pixel from './components/mascot/Pixel'
 import './App.css'
 
 function App() {
@@ -42,6 +52,7 @@ function App() {
                     element={
                       <>
                         <Navbar />
+                        <Suspense fallback={<PageFallback />}>
                         <Routes>
                           <Route path="/" element={<Home />} />
                           <Route path="/about" element={<About />} />
@@ -52,6 +63,7 @@ function App() {
                           <Route path="/auth/callback" element={<AuthCallback />} />
                           <Route path="/:tableNumber" element={<Home />} />
                         </Routes>
+                        </Suspense>
                       </>
                     }
                   />
@@ -61,7 +73,10 @@ function App() {
                     path="/admin/*"
                     element={
                       <AdminGuard>
+                        <Suspense fallback={<PageFallback />}>
                         <AdminLayout>
+                          {/* Inner boundary: switching admin pages keeps the sidebar visible */}
+                          <Suspense fallback={<PageFallback />}>
                           <Routes>
                             <Route path="ingredients" element={<IngredientsPage />} />
                             <Route path="allergens" element={<AllergensPage />} />
@@ -78,11 +93,14 @@ function App() {
                             <Route path="update-about" element={<UpdateAboutPage />} />
                             <Route path="" element={<IngredientsPage />} />
                           </Routes>
+                          </Suspense>
                         </AdminLayout>
+                        </Suspense>
                       </AdminGuard>
                     }
                   />
                 </Routes>
+                <Pixel />
               </div>
             </Router>
           </OrderNotificationProvider>

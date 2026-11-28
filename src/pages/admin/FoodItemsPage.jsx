@@ -1,4 +1,7 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo, useDeferredValue } from 'react';
+import { cldImage } from '../../utils/image';
+
+const ADMIN_PAGE_SIZE = 25;
 import AdminTable from '../../components/admin/shared/AdminTable';
 import FormModal from '../../components/admin/shared/FormModal';
 import FileUploadField from '../../components/admin/shared/FileUploadField';
@@ -282,8 +285,38 @@ export const FoodItemsPage = () => {
   const getPrimaryCategoryName = (categoryId) =>
     categories.find(c => c.id === categoryId)?.name || '—';
 
-  const availableCount = foodItems.filter(f => f.available).length;
-  const veganCount = foodItems.filter(f => f.isVegan).length;
+  const { availableCount, veganCount } = useMemo(() => ({
+    availableCount: foodItems.filter(f => f.available).length,
+    veganCount: foodItems.filter(f => f.isVegan).length,
+  }), [foodItems]);
+
+  // Search + sort + 25 per page (rendering all 200+ rows with photos at once was slow)
+  const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
+  const [sort, setSort] = useState({ key: null, dir: 'asc' });
+  const [page, setPage] = useState(1);
+  useEffect(() => { setPage(1); }, [deferredSearch, sort]);
+
+  const filteredItems = useMemo(() => {
+    const q = deferredSearch.trim().toLowerCase();
+    const list = q ? foodItems.filter(f => (f.name || '').toLowerCase().includes(q)) : [...foodItems];
+    if (sort.key) {
+      const dir = sort.dir === 'desc' ? -1 : 1;
+      list.sort((a, b) => {
+        const x = a[sort.key], y = b[sort.key];
+        if (typeof x === 'number' && typeof y === 'number') return (x - y) * dir;
+        return String(x ?? '').localeCompare(String(y ?? '')) * dir;
+      });
+    }
+    return list;
+  }, [foodItems, deferredSearch, sort]);
+
+  const lastPage = Math.max(1, Math.ceil(filteredItems.length / ADMIN_PAGE_SIZE));
+  const currentPage = Math.min(page, lastPage); // stays valid after a delete
+  const pageItems = useMemo(
+    () => filteredItems.slice((currentPage - 1) * ADMIN_PAGE_SIZE, currentPage * ADMIN_PAGE_SIZE),
+    [filteredItems, currentPage]
+  );
 
   const columns = [
     { key: 'id', label: '#', sortable: true, render: (v) => <span style={{ color: 'var(--fi-muted)', fontSize: '.78rem' }}>#{v}</span> },
@@ -291,7 +324,7 @@ export const FoodItemsPage = () => {
       key: 'imageUrl', label: '',
       render: (url) => (
         <div style={{ width: 40, height: 40, borderRadius: 8, overflow: 'hidden', background: 'var(--fi-sand)', flexShrink: 0 }}>
-          {url ? <img src={url} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} /> : <span style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', fontSize: '1.2rem' }}>🍽️</span>}
+          {url ? <img src={cldImage(url, { w: 80, h: 80 })} alt="" width={40} height={40} loading="lazy" decoding="async" style={{ width: '100%', height: '100%', objectFit: 'cover' }} /> : <span style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', fontSize: '1.2rem' }}>🍽️</span>}
         </div>
       ),
     },
@@ -372,12 +405,29 @@ export const FoodItemsPage = () => {
 
       {/* ── Table ──────────────────────────────────────────── */}
       <div style={{ background: '#fff', borderRadius: 16, border: '1px solid var(--fi-border)', boxShadow: 'var(--fi-shadow)', overflow: 'hidden' }}>
+        <div style={{ padding: '14px 16px', borderBottom: '1px solid var(--fi-border)' }}>
+          <input
+            type="search"
+            className="fi-field"
+            placeholder="Search dishes by name…"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            style={{ maxWidth: 360 }}
+          />
+        </div>
         <AdminTable
           columns={columns}
-          data={foodItems}
+          data={pageItems}
           loading={loading}
           actions={actions}
-          emptyMessage="No food items found"
+          onSort={(key, dir) => setSort({ key, dir })}
+          pagination={filteredItems.length > ADMIN_PAGE_SIZE ? {
+            page: currentPage,
+            pageSize: ADMIN_PAGE_SIZE,
+            total: filteredItems.length,
+            onPageChange: (p) => setPage(Math.min(Math.max(1, p), lastPage)),
+          } : undefined}
+          emptyMessage={search ? 'No dishes match your search' : 'No food items found'}
         />
       </div>
 

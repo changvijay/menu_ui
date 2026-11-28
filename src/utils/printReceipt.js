@@ -1,4 +1,13 @@
-export const printReceipt = (order, tablesMap = {}) => {
+export const printReceipt = (order, tablesMap = {}, { gstin = '' } = {}) => {
+  // GST is split equally into CGST + SGST. The rate is derived from the order itself,
+  // so reprinting an old bill stays correct after the tenant changes its GST %.
+  const taxAmount = Number(order.tax) || 0;
+  const taxable = (Number(order.totalAmount) || 0) - (Number(order.discount) || 0);
+  const gstRate = taxable > 0 ? Math.round((taxAmount / taxable) * 10000) / 100 : 0;
+  const cgstAmount = Math.round((taxAmount / 2) * 100) / 100;
+  const sgstAmount = Math.round((taxAmount - cgstAmount) * 100) / 100;
+  const safeGstin = String(gstin || '').replace(/[^0-9A-Z]/gi, '').toUpperCase();
+
   const iframe = document.createElement('iframe');
   iframe.style.position = 'absolute';
   iframe.style.top = '-9999px';
@@ -10,13 +19,17 @@ export const printReceipt = (order, tablesMap = {}) => {
   const doc = iframe.contentWindow.document;
   
   const formatPrice = (p) => `₹${(Number(p) || 0).toFixed(2)}`;
+  // Customer-entered text (notes, names, address) must never be injected as HTML.
+  const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+  const addr = order.deliveryMode === 'delivery' ? order.deliveryAddress : null;
+  const deliveryFee = Number(order.deliveryFee) || 0;
   
   // Format items
   const itemsHtml = order.items.map(item => `
     <tr class="item-row">
       <td class="item-name">
-        ${item.foodItemName || item.name}
-        ${item.specialRequest ? `<div class="item-notes">Note: ${item.specialRequest}</div>` : ''}
+        ${esc(item.foodItemName || item.name)}
+        ${item.specialRequest ? `<div class="item-notes">Note: ${esc(item.specialRequest)}</div>` : ''}
       </td>
       <td class="item-qty">${item.quantity}</td>
       <td class="item-price">${formatPrice(item.price != null ? item.price : (item.subtotal / Math.max(item.quantity, 1)))}</td>
@@ -72,6 +85,7 @@ export const printReceipt = (order, tablesMap = {}) => {
         <div class="header">
           <h1>CHAI SUTTA BAR</h1>
           <h2>Tax Invoice</h2>
+          ${safeGstin ? `<div style="font-size: 11px;">GSTIN: ${safeGstin}</div>` : ''}
         </div>
         
         <div class="info">
@@ -89,8 +103,14 @@ export const printReceipt = (order, tablesMap = {}) => {
             <span>Type: ${order.deliveryMode || 'Dine In'}</span>
             <span>${tableInfo ? 'Table: ' + tableInfo : ''}</span>
           </div>
-          ${order.user?.name ? `<div class="info-row"><span>Customer: ${order.user.name}</span></div>` : ''}
+          ${order.user?.name ? `<div class="info-row"><span>Customer: ${esc(order.user.name)}</span></div>` : ''}
         </div>
+        ${addr ? `
+        <div class="info">
+          <strong>Deliver to:</strong> ${esc(addr.contactName)} · ${esc(addr.phone)}<br/>
+          ${esc([addr.addressLine2, addr.addressLine1].filter(Boolean).join(', '))}${addr.pincode ? ` - ${esc(addr.pincode)}` : ''}
+          ${order.deliveryDistanceKm != null ? `<br/>Distance: ${esc(order.deliveryDistanceKm)} km` : ''}
+        </div>` : ''}
 
         <table>
           <thead>
@@ -116,10 +136,19 @@ export const printReceipt = (order, tablesMap = {}) => {
             <span>Discount</span>
             <span>-${formatPrice(order.discount)}</span>
           </div>` : ''}
-          ${Number(order.tax) > 0 ? `
+          ${taxAmount > 0 ? `
           <div class="totals-row">
-            <span>Tax</span>
-            <span>${formatPrice(order.tax)}</span>
+            <span>CGST${gstRate ? ` (${gstRate / 2}%)` : ''}</span>
+            <span>${formatPrice(cgstAmount)}</span>
+          </div>
+          <div class="totals-row">
+            <span>SGST${gstRate ? ` (${gstRate / 2}%)` : ''}</span>
+            <span>${formatPrice(sgstAmount)}</span>
+          </div>` : ''}
+          ${order.deliveryMode === 'delivery' ? `
+          <div class="totals-row">
+            <span>Delivery fee</span>
+            <span>${deliveryFee > 0 ? formatPrice(deliveryFee) : 'FREE'}</span>
           </div>` : ''}
           <div class="totals-row grand">
             <span>Grand Total</span>
@@ -130,7 +159,7 @@ export const printReceipt = (order, tablesMap = {}) => {
         ${order.notes ? `
         <div class="divider"></div>
         <div class="info">
-          <strong>Note:</strong> ${order.notes}
+          <strong>Note:</strong> ${esc(order.notes)}
         </div>
         ` : ''}
 
